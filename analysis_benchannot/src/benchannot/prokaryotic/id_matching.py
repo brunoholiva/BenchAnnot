@@ -13,6 +13,7 @@ from Bio import SeqIO
 from typing import Dict, List, Optional, Union
 
 from benchannot.io.gff import parse_gff3
+from benchannot.paths import ANALYSIS_ROOT
 
 
 def clean_id(val: str) -> str:
@@ -93,6 +94,9 @@ def _build_uniprot_session() -> requests.Session:
     return session
 
 
+DEFAULT_UNIPROT_CACHE_DIR = ANALYSIS_ROOT / "assets" / "uniprot_cache" / "prokaryotic"
+
+
 def _mapping_cache_path(
     cache_dir: Path,
     real_from: str,
@@ -108,6 +112,29 @@ def _mapping_cache_path(
     return Path(cache_dir) / filename, digest
 
 
+def _try_load_cached_mapping(
+    candidate_path: Path, expected_digest: str
+) -> Optional[pd.DataFrame]:
+    if not candidate_path.exists():
+        return None
+    try:
+        payload = json.loads(candidate_path.read_text(encoding="utf-8"))
+        meta = payload.get("metadata", {})
+        tsv_text = payload.get("tsv", "")
+        if meta.get("query_sha256") != expected_digest:
+            return None
+        cached_df = (
+            pd.read_csv(io.StringIO(tsv_text), sep="\t", dtype=str)
+            if tsv_text.strip()
+            else pd.DataFrame(columns=["From", "To"])
+        )
+        if len(cached_df) == meta.get("row_count", -1):
+            return cached_df
+    except Exception as exc:
+        print(f"    [!] Ignoring unreadable cache {candidate_path.name}: {exc}")
+    return None
+
+
 def safe_uniprot_mapping(
     id_list: List[str],
     from_db: str,
@@ -117,12 +144,12 @@ def safe_uniprot_mapping(
     chunk_size: int = 5000,
     cache_dir: Optional[Union[str, Path]] = None,
 ) -> pd.DataFrame:
-    """Map identifiers via the UniProt ID Mapping REST API with connection reuse.
+    """Map identifiers via verified local cache first, falling back to UniProt REST API.
 
-    Uses a pooled ``requests.Session`` with short TCP/TLS connect timeouts so
-    dropped handshakes fail fast instead of stalling for 60s, checks job status
-    with ``allow_redirects=False`` to avoid downloading full JSON entries on
-    ``303 See Other`` redirects, and bisects failed chunks during rescue passes.
+    Checks ``cache_dir`` (if provided) and the repository's committed
+    ``DEFAULT_UNIPROT_CACHE_DIR`` for a SHA-256-verified snapshot matching the
+    exact query set. On a cache miss, queries ``rest.uniprot.org`` over a pooled
+    keep-alive ``requests.Session`` and writes a new cache file when complete.
     """
     api_map = {
         "GI number": "GI_number",
@@ -149,42 +176,42 @@ def safe_uniprot_mapping(
         else None
     )
 
-    cache_path: Optional[Path] = None
-    query_digest: Optional[str] = None
+    write_cache_dir = Path(cache_dir) if cache_dir is not None else DEFAULT_UNIPROT_CACHE_DIR
+    cache_path, query_digest = _mapping_cache_path(
+        write_cache_dir, real_from, real_to, effective_tax, clean_ids
+    )
+
+    search_dirs: List[Path] = []
     if cache_dir is not None:
-        cache_path, query_digest = _mapping_cache_path(
-            Path(cache_dir), real_from, real_to, effective_tax, clean_ids
+        search_dirs.append(Path(cache_dir))
+    if DEFAULT_UNIPROT_CACHE_DIR not in search_dirs:
+        search_dirs.append(DEFAULT_UNIPROT_CACHE_DIR)
+
+    for candidate_dir in search_dirs:
+        candidate_path, _ = _mapping_cache_path(
+            candidate_dir, real_from, real_to, effective_tax, clean_ids
         )
-        if cache_path.exists():
-            try:
-                payload = json.loads(cache_path.read_text(encoding="utf-8"))
-                meta = payload.get("metadata", {})
-                tsv_text = payload.get("tsv", "")
-                if meta.get("query_sha256") == query_digest:
-                    cached_df = (
-                        pd.read_csv(io.StringIO(tsv_text), sep="\t", dtype=str)
-                        if tsv_text.strip()
-                        else pd.DataFrame(columns=["From", "To"])
-                    )
-                    if len(cached_df) == meta.get("row_count", -1):
-                        print(
-                            f"  > Mapping: {from_db} -> {to_db} ({len(clean_ids)} IDs) "
-                            f"[cached: {len(cached_df)} rows]."
-                        )
-                        return cached_df
-            except Exception as exc:
-                print(f"    [!] Ignoring unreadable cache {cache_path.name}: {exc}")
+        cached_df = _try_load_cached_mapping(candidate_path, query_digest)
+        if cached_df is not None:
+            print(
+                f"  > Mapping: {from_db} -> {to_db} ({len(clean_ids)} IDs) "
+                f"[cached: {len(cached_df)} rows]."
+            )
+            return cached_df
 
     print(f"  > Mapping: {from_db} -> {to_db} ({len(clean_ids)} IDs)...")
     submit_url = "https://rest.uniprot.org/idmapping/run"
     session = _build_uniprot_session()
+    host_unreachable = False
 
     def map_chunk(chunk_ids: List[str]) -> Optional[pd.DataFrame]:
+        nonlocal host_unreachable
         payload = {"from": real_from, "to": real_to, "ids": ",".join(chunk_ids)}
         if effective_tax is not None:
             payload["taxId"] = effective_tax
 
         job_id = None
+        connect_failures = 0
         for attempt in range(5):
             try:
                 response = session.post(submit_url, data=payload, timeout=(10, 60))
@@ -198,6 +225,12 @@ def safe_uniprot_mapping(
                 job_id = response.json().get("jobId")
                 if job_id:
                     break
+            except requests.exceptions.ConnectionError as e:
+                connect_failures += 1
+                print(
+                    f"    [-] Submit retry {attempt + 1}/5 ({real_from}, "
+                    f"{len(chunk_ids)} IDs): {e}"
+                )
             except Exception as e:
                 print(
                     f"    [-] Submit retry {attempt + 1}/5 ({real_from}, "
@@ -205,6 +238,8 @@ def safe_uniprot_mapping(
                 )
             time.sleep(min(2 * (attempt + 1), 8))
         if not job_id:
+            if connect_failures == 5:
+                host_unreachable = True
             return None
 
         status_url = f"https://rest.uniprot.org/idmapping/status/{job_id}"
@@ -290,6 +325,9 @@ def safe_uniprot_mapping(
     try:
         for i in range(0, len(clean_ids), chunk_size):
             chunk = clean_ids[i : i + chunk_size]
+            if host_unreachable:
+                pending.append(chunk)
+                continue
             mapped = map_chunk(chunk)
             if mapped is None:
                 pending.append(chunk)
@@ -298,8 +336,14 @@ def safe_uniprot_mapping(
             if i + chunk_size < len(clean_ids):
                 time.sleep(0.5)
 
+        if host_unreachable:
+            print(
+                "    [!!] rest.uniprot.org is unreachable; "
+                "skipping sub-chunk rescue passes."
+            )
+
         for round_no in range(3):
-            if not pending:
+            if not pending or host_unreachable:
                 break
             split_pending: List[List[str]] = []
             for chunk in pending:
@@ -316,6 +360,9 @@ def safe_uniprot_mapping(
             )
             remaining = []
             for chunk in pending:
+                if host_unreachable:
+                    remaining.append(chunk)
+                    continue
                 mapped = map_chunk(chunk)
                 if mapped is None:
                     remaining.append(chunk)
